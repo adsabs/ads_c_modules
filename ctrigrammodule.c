@@ -18,13 +18,14 @@
 #include <string.h>
 #include <stdlib.h>
 #include <Python.h>
+#include <limits.h>
 
 #define MAX_CHAR 255
 #define INDL_CHUNKSIZE 400
 #define maxlen  151
 
 typedef struct {   
-   unsigned short ind;
+   unsigned int ind;
    float          hits;
 } trighit_t;
 
@@ -33,8 +34,19 @@ typedef struct {
  *  ( it would good if they dissapear from module ) 
  */
 static trighit_t       *trighits;
-static unsigned short   numstrings=0;
-static unsigned short **theindex;
+static unsigned int   numstrings=0;
+static unsigned int **theindex;
+
+/*
+ * Per-lookup hit counters.  hitcount[k] is the number of trigrams of the
+ * lookup string found in stringlist[k], and touched[] lists the k with a
+ * nonzero count.  A lookup therefore only visits, and afterwards resets,
+ * the strings that share at least one trigram with the lookup string,
+ * instead of zeroing and sorting a record for every indexed string.
+ */
+static float          *hitcount;
+static unsigned int   *touched;
+static unsigned int    numtouched=0;
 
 static char           **stringlist;
 static char            *indexchars="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 &";
@@ -49,12 +61,12 @@ static unsigned char    charind[MAX_CHAR+1];
 static int         WLD           (char *word, char *sample, int limit);
 static void        buildcharind  (void) ;
 static int         trigind       (unsigned char *trig);
-static int         ind_add       (unsigned short **indlist,
-                                      unsigned short stringind) ;
-static int         trig_add      (char *str,unsigned short **theindex,
-                                      unsigned short stringind);
+static int         ind_add       (unsigned int **indlist,
+                                      unsigned int stringind) ;
+static int         trig_add      (char *str,unsigned int **theindex,
+                                      unsigned int stringind);
 static PyObject *  buildind      (PyObject *self,PyObject *args);
-static int         addhits       (unsigned short *hitlist) ;
+static int         addhits       (unsigned int *hitlist) ;
 static int         hitcompare    (const void* a,const void* b);
 PyObject *         lookup        (PyObject *self,PyObject *args);
 void               initctrigram  (void);
@@ -213,21 +225,21 @@ trigind(unsigned char *trig)
 
 
 /* 
- *  Function:    ind_add  (unsigned short **indlist,unsigned short stringind) 
+ *  Function:    ind_add  (unsigned int **indlist,unsigned int stringind) 
  *
  *  Description: Add stringind to the index list 
  *               (an extensible array) indlist 
  *
  ********************************************************/
 static int 
-ind_add(unsigned short **indlist,unsigned short stringind) 
+ind_add(unsigned int **indlist,unsigned int stringind) 
 {   
 
-   unsigned short *indp;
+   unsigned int *indp;
    int i;
 
    if (!*indlist) {   
-       *indlist     = (unsigned short*)malloc(INDL_CHUNKSIZE*sizeof(unsigned short));
+       *indlist     = (unsigned int*)malloc(INDL_CHUNKSIZE*sizeof(unsigned int));
       (*indlist)[0] = INDL_CHUNKSIZE-1;
       (*indlist)[1] = stringind;
       for (i=2;i<INDL_CHUNKSIZE;i++) {
@@ -246,8 +258,8 @@ ind_add(unsigned short **indlist,unsigned short stringind)
    }
 
    if (indp-*indlist==(*indlist)[0]) {   
-         *indlist = (unsigned short *) realloc (*indlist,
-                            ((*indlist)[0]+1+INDL_CHUNKSIZE)*sizeof(unsigned short));
+         *indlist = (unsigned int *) realloc (*indlist,
+                            ((*indlist)[0]+1+INDL_CHUNKSIZE)*sizeof(unsigned int));
         (*indlist)[0] += INDL_CHUNKSIZE;
           indp = (*indlist)+1;
 
@@ -266,14 +278,14 @@ ind_add(unsigned short **indlist,unsigned short stringind)
 
 
 /* 
- *  Function:      trig_add(char *str,unsigned short **theindex,
- *                        unsigned short stringind)
+ *  Function:      trig_add(char *str,unsigned int **theindex,
+ *                        unsigned int stringind)
  *
  *  Description:  add the trigrams found in str to trigind 
  *
  *******************************************************************/
 static int 
-trig_add(char *str,unsigned short **theindex,unsigned short stringind)
+trig_add(char *str,unsigned int **theindex,unsigned int stringind)
 {   
    char *cp=str,
         *ep=str;
@@ -308,7 +320,7 @@ buildind(PyObject *self,PyObject *args)
 {   
     int       i;
     char    **curstr;
-    unsigned short     stringind;
+    unsigned int     stringind;
     PyObject *strlist;
 
     if (!PyArg_ParseTuple(args,"O",&strlist)) {   
@@ -316,7 +328,12 @@ buildind(PyObject *self,PyObject *args)
           return NULL;
     }
 
-    numstrings = PyList_Size(strlist);
+    if (PyList_Size(strlist) >= UINT_MAX) {
+          PyErr_SetString(PyExc_OverflowError,
+                          "too many strings for the trigram index");
+          return NULL;
+    }
+    numstrings = (unsigned int) PyList_Size(strlist);
     stringlist = (char **) malloc ((numstrings + 1) * sizeof(char*));
 
     for (i=0; i<numstrings; i++) {   
@@ -326,10 +343,10 @@ buildind(PyObject *self,PyObject *args)
 
     stringlist[numstrings] = NULL;
 
-    theindex = (unsigned short **) malloc ( (usedchars+1) *
+    theindex = (unsigned int **) malloc ( (usedchars+1) *
                                             (usedchars+1) *
                                             (usedchars+1) *
-                                            sizeof(unsigned short*));
+                                            sizeof(unsigned int*));
 
     for (i=0; i<usedchars*usedchars*usedchars; i++) {
         theindex[i] = NULL;
@@ -345,6 +362,13 @@ buildind(PyObject *self,PyObject *args)
     }
 
     trighits = malloc((numstrings+1)*sizeof(trighit_t));
+    hitcount = calloc(numstrings+1, sizeof(float));
+    touched  = malloc((numstrings+1)*sizeof(unsigned int));
+
+    if (!trighits || !hitcount || !touched) {
+          PyErr_NoMemory();
+          return NULL;
+    }
 
 
     /*
@@ -362,22 +386,26 @@ buildind(PyObject *self,PyObject *args)
 
 
 /* 
- * Function:    addhits(unsigned short *hitlist) 
+ * Function:    addhits(unsigned int *hitlist) 
  *
- * Description: Add hits
+ * Description: Add one hit for every string in hitlist, and
+ *              remember the strings that get their first hit
  *
  **********************************************************/
-static int 
-addhits(unsigned short *hitlist) 
-{   
-   unsigned short *hp=hitlist;
+static int
+addhits(unsigned int *hitlist)
+{
+   unsigned int *hp=hitlist;
+   unsigned int  k;
 
    if (!hp) return 0;
 
    hp++;
 
-   while (*hp) { 
-      trighits[*hp++-1].hits++;
+   while (*hp) {
+      k = *hp++ - 1;
+      if (hitcount[k] == 0) touched[numtouched++] = k;
+      hitcount[k]++;
    }
 
    return 0;
@@ -408,48 +436,45 @@ hitcompare(const void* a,const void* b)
 PyObject *
 lookup(PyObject *self,PyObject *args)
 {   
-   char      *cp,
-             *ep;
-   int        i;
-   char      *str;
-   int        ind;
-   int        nummatches=10;
+   char        *cp,
+               *ep;
+   unsigned int i,
+                k;
+   char        *str;
+   int          ind;
+   int          nummatches=10;
 
-   int        origlen,
-              maxtrigs,
-              numsuspect,
-              minhits;
+   int          origlen,
+                maxtrigs,
+                minhits;
+   unsigned int numsuspect,
+                numresults;
 
-   double     delta;
-   trighit_t *curhit;
-   PyObject  *reslist;
+   float        maxhits;
+   double       delta;
+   trighit_t   *curhit;
+   PyObject    *reslist;
 
-   if (!PyArg_ParseTuple(args,"si",&str,&nummatches)) {   
+   if (!PyArg_ParseTuple(args,"si",&str,&nummatches)) {
         PyErr_SetString(PyExc_ValueError,"Invalid arguments");
         return NULL;
    }
 
    cp = ep = str;
 
-   /* Trighits will contain how many trigrams from the corresponding
-	 template string are found in the lookup string.  We initialize them
-	 all to zero so we can add into them later. */
-   for (i=0;i<=numstrings;i++) {   
-        trighits[i].ind = i;
-        trighits[i].hits = 0;
-   }
-
    /* We can't do strings shorter than three characters.  ep points
 	 to the end of the current trigram */
    for (i=0;i<2;i++,ep++) {
-      if (!*ep) {   
+      if (!*ep) {
           PyErr_SetString(PyExc_ValueError,"Short string");
           return NULL;
       }
    }
 
-   /* For each trigram until the end of the string, add one to
-	 each template string hit counter that contains the trigram */
+   /* For each trigram until the end of the string, add one to the
+	 hit counter of each template string that contains the trigram.
+	 All counters are zero here; touched[] collects the strings hit. */
+   numtouched = 0;
    while (*ep) {
        ind = trigind(cp);
        if (ind>=0) addhits(theindex[ind]);
@@ -457,45 +482,46 @@ lookup(PyObject *self,PyObject *args)
        cp++;
    }
 
-   /* Sort the trighits array.  Shortly we will nuke all hopeless cases,
-	 and that's why we need the array sorted. */
-   qsort(trighits,numstrings,sizeof(trighit_t),hitcompare);
-
    /* If we have no hits at all, we give up */
-   if (trighits[0].hits<0.1) return Py_BuildValue("");
+   if (numtouched == 0) return Py_BuildValue("");
 
-   minhits = trighits[0].hits/2;
+   /* Only templates with at least half the best hit count are
+	 considered further. */
+   maxhits = 0;
+   for (i=0;i<numtouched;i++) {
+       if (hitcount[touched[i]] > maxhits) maxhits = hitcount[touched[i]];
+   }
+
+   minhits = maxhits/2;
 
    if (0==minhits) minhits = 1;
 
-   curhit   = trighits;
    origlen  = strlen(str);
    maxtrigs = strlen(str);
 
-   /* Normalize the number of hits to the number of trigrams in 
-	 the lookup string and the length of the respective template 
-	 string (because longer template strings will of course have
-	 more trigrams and thus would yield higher scores) */
-   while (curhit->hits>=minhits) { 
-      delta = abs((strlen(stringlist[curhit->ind])-origlen)) / maxtrigs;
+   /* Collect these candidates, normalizing the number of hits to the
+	 number of trigrams in the lookup string and the length of the
+	 respective template string (because longer template strings will
+	 of course have more trigrams and thus would yield higher scores) */
+   numsuspect = 0;
+   for (i=0;i<numtouched;i++) {
+      k = touched[i];
+      if (hitcount[k] < minhits) continue;
+
+      delta = abs((strlen(stringlist[k])-origlen)) / maxtrigs;
 
       if (delta<0) delta = 0;
 
-      curhit->hits = curhit->hits/maxtrigs-delta;
-      curhit++;
+      curhit = trighits + numsuspect++;
+      curhit->ind  = k;
+      curhit->hits = hitcount[k]/maxtrigs-delta;
    }
-
-   numsuspect = curhit-trighits;
-
-   /* Now sort again, pushing up the templates with the best
-	 normalized scores */
-   qsort(trighits,numsuspect,sizeof(trighit_t),hitcompare);
 
    /* Now compute a normalized levenshtein distance for the numsuspect
 	 best hits and combine that with the number of hits.  This is
 	 complete bullshit in theory but works quite well in practice */
    curhit = trighits;
-   for (i=0;i<numsuspect;i++) { 
+   for (i=0;i<numsuspect;i++) {
        curhit->hits = 1-(1-curhit->hits) *
                  (float) WLD(stringlist[curhit->ind],str,maxlen/3)/origlen;
 
@@ -506,14 +532,26 @@ lookup(PyObject *self,PyObject *args)
 
    qsort(trighits,numsuspect,sizeof(trighit_t),hitcompare);
 
-   if (numsuspect>nummatches) numsuspect = nummatches;
+   /* Return at most nummatches results, and only candidates.  If fewer
+	 candidates passed the cut-off than were asked for, the list is
+	 shorter.  (Earlier versions padded it with other templates and
+	 returned their raw hit counts as scores, see issue #373.) */
+   numresults = (nummatches < 0) ? 0 : (unsigned int) nummatches;
+   if (numresults > numsuspect) numresults = numsuspect;
+
+   /* Reset the hit counters for the next lookup */
+   for (i=0;i<numtouched;i++) {
+       hitcount[touched[i]] = 0;
+   }
+   numtouched = 0;
 
    /* Finally, get the indices of the best matching templates from
 	 the trighit_ts, build python strings from them and return the
 	 result. */
-   reslist = PyList_New(nummatches);
+   reslist = PyList_New(numresults);
+   if (!reslist) return NULL;
 
-   for (i=0;i<nummatches;i++) {
+   for (i=0;i<numresults;i++) {
      PyList_SetItem(reslist,i,Py_BuildValue("sf",
        stringlist[trighits[i].ind],trighits[i].hits));
    }
